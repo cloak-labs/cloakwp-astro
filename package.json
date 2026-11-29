@@ -1,0 +1,66 @@
+{
+  "name": "@cloakwp/astro",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Astro request and preview adapters for CloakWP.",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./public-cache": {
+      "types": "./dist/public-cache.d.ts",
+      "import": "./dist/public-cache.js"
+    },
+    "./vercel": {
+      "types": "./dist/vercel.d.ts",
+      "import": "./dist/vercel.js"
+    },
+    "./vercel/revalidate": {
+      "types": "./dist/vercel-revalidate.d.ts",
+      "import": "./dist/vercel-revalidate.js"
+    }
+  },
+  "scripts": {
+    "format": "oxfmt --write .",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "prepack": "npm run build"
+  },
+  "peerDependencies": {
+    "astro": "^7.2.1",
+    "cloakwp": ">0.6.10 <1",
+    "@astrojs/vercel": "^11.0.22"
+  },
+  "devDependencies": {
+    "astro": "7.4.13",
+    "typescript": "7.0.2",
+    "oxfmt": "0.71.0",
+    "@types/node": "^24.0.0",
+    "cloakwp": "workspace:*",
+    "@astrojs/vercel": "11.0.22"
+  },
+  "license": "LGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cloak-labs/cloakwp-astro.git"
+  },
+  "homepage": "https://github.com/cloak-labs/cloakwp-astro#readme",
+  "bugs": {
+    "url": "https://github.com/cloak-labs/cloakwp-astro/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "peerDependenciesMeta": {
+    "@astrojs/vercel": {
+      "optional": true
+    }
+  }
+}
