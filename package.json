@@ -30,8 +30,8 @@
   },
   "peerDependencies": {
     "astro": "^7.2.1",
-    "cloakwp": ">0.6.10 <1",
-    "@astrojs/vercel": "^11.0.22"
+    "cloakwp": ">=0.7.0 <1",
+    "@astrojs/vercel": "11.0.22"
   },
   "devDependencies": {
     "astro": "7.4.13",

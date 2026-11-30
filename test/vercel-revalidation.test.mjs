@@ -16,6 +16,7 @@ test("an unpublished page succeeds only when the deployment confirms its regener
   const urls = [];
   await revalidator(async (url, options) => {
     urls.push(url.href);
+    assert.equal(options.method, "HEAD");
     assert.equal(options.headers["x-prerender-revalidate"], "test-token");
     assert.equal(options.redirect, "manual");
     return new Response("Page not found", {
@@ -23,10 +24,7 @@ test("an unpublished page succeeds only when the deployment confirms its regener
       headers: { "x-vercel-cache": "REVALIDATED" },
     });
   })("/one/child/");
-  assert.deepEqual(urls, [
-    "https://frontend.example/one/child",
-    "https://frontend.example/one/child/",
-  ]);
+  assert.deepEqual(urls, ["https://frontend.example/one/child"]);
   for (const [status, cache] of [
     [200, "HIT"],
     [404, "MISS"],

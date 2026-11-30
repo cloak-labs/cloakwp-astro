@@ -1,6 +1,11 @@
 import type { APIContext, APIRoute } from "astro";
 import { handleCloakWpRequest, type CloakWpSessionOptions } from "cloakwp/rest";
-import type { PreviewModeParams } from "cloakwp/preview";
+import {
+  openPreviewSession,
+  previewCookieName,
+  sealPreviewSession,
+  type PreviewModeParams,
+} from "cloakwp/preview";
 
 type Preview = { pathname: string; data: PreviewModeParams; expires: number };
 declare global {
@@ -13,24 +18,32 @@ declare global {
 
 const normalize = (path: string) => path.replace(/\/+$/, "") || "/";
 
+/** Read the signed cookie on the verified public path, including on a private draft route. */
 export async function getCloakWpPreview({
+  cookies,
+  secret,
   session,
   url,
-}: Pick<APIContext, "session" | "url">) {
-  const preview = await session?.get("cloakwpPreview");
+}: Pick<APIContext, "url"> &
+  Partial<Pick<APIContext, "cookies" | "session">> & { secret?: string }) {
+  const value = cookies?.get(previewCookieName)?.value;
+  const preview = value
+    ? await openPreviewSession(value, secret)
+    : await session?.get("cloakwpPreview");
   if (
     preview &&
-    preview.expires > Date.now() &&
+    (!("expires" in preview) || Number(preview.expires) > Date.now()) &&
     normalize(preview.pathname) === normalize(url.pathname)
-  ) {
+  )
     return { enabled: true, pathname: preview.pathname, data: preview.data };
-  }
 }
 
-/** Bind CloakWP's standard Request/Response handler to Astro sessions and route caching. */
+/** Bind the shared CloakWP HTTP contract to Astro cookies and route caching. */
 export function createCloakWpRouteHandler(options: {
   secret: () => string | undefined;
   session: () => CloakWpSessionOptions | Promise<CloakWpSessionOptions>;
+  /** Optionally scope draft authorization independently of webhook and login credentials. */
+  previewSecret?: () => string | undefined;
   revalidationSecret?: () => string | undefined;
   /** Regenerate through a shared cache when running on a platform such as Vercel. */
   revalidatePath?: (path: string) => void | Promise<void>;
@@ -38,12 +51,19 @@ export function createCloakWpRouteHandler(options: {
   indexPaths?: readonly string[];
   previewPathname?: (path: string) => string;
   warmOrigin?: string;
+  afterResponse?: (work: () => Promise<void>) => void;
   /** Translate a legacy CMS path to the public route stored in Astro's cache. */
   canonicalPathname?: (path: string) => string;
 }): APIRoute {
   const canonical = options.canonicalPathname ?? ((path: string) => path);
-  return async ({ request, params, session, cache }) => {
+  return async ({ request, params, cookies, session, cache }) => {
     const route = (params.route ?? "").split("/").filter(Boolean);
+    const secret =
+      route[0] === "preview" && options.previewSecret
+        ? options.previewSecret()
+        : route[0] === "revalidate" && options.revalidationSecret
+          ? options.revalidationSecret()
+          : options.secret();
     const pending = new Map<string, Promise<void>>();
     async function invalidate(path: string) {
       if (options.revalidatePath) return options.revalidatePath(path);
@@ -67,10 +87,7 @@ export function createCloakWpRouteHandler(options: {
     }
     const response = await handleCloakWpRequest(request, {
       route,
-      secret:
-        route[0] === "revalidate" && options.revalidationSecret
-          ? options.revalidationSecret()
-          : options.secret(),
+      secret,
       session: route[0] === "auth" ? await options.session() : undefined,
       async revalidatePath(cmsPath) {
         await Promise.all(
@@ -82,28 +99,44 @@ export function createCloakWpRouteHandler(options: {
       scheduleCacheWarming(paths) {
         if (options.revalidatePath || !options.warmOrigin) return;
         const origin = new URL(options.warmOrigin).origin;
-        for (const path of new Set([
-          ...paths.map(canonical),
-          ...(options.indexPaths ?? []),
-        ])) {
-          const target = new URL(path, origin);
-          if (target.origin === origin)
-            void fetch(target, { redirect: "manual" })
-              .then((r) => r.arrayBuffer())
-              .catch(() => {});
-        }
+        const targets = new Set(
+          [...paths.map(canonical), ...(options.indexPaths ?? [])].map(
+            normalize,
+          ),
+        );
+        const warm = async () => {
+          await Promise.allSettled(
+            [...targets].map(async (path) => {
+              const url = new URL(path, origin);
+              if (url.origin !== origin) return;
+              const response = await fetch(url, { redirect: "manual" });
+              await response.body?.pipeTo(new WritableStream());
+            }),
+          );
+        };
+        if (options.afterResponse) options.afterResponse(warm);
+        else setTimeout(() => void warm(), 0);
       },
       async enablePreviewMode({ data, pathname, maxAge }) {
-        if (!session)
-          throw new Error("CloakWP previews require an Astro session driver");
-        await session.regenerate();
-        session.set("cloakwpPreview", {
-          data,
-          pathname,
-          expires: Date.now() + maxAge * 1000,
-        });
+        if (!secret)
+          throw new Error("CloakWP preview signing is not configured.");
+        const secure = new URL(request.url).protocol === "https:";
+        cookies.set(
+          previewCookieName,
+          await sealPreviewSession({ data, pathname }, secret, maxAge),
+          {
+            httpOnly: true,
+            secure,
+            sameSite: secure ? "none" : "lax",
+            path: options.previewPathname?.(pathname) ?? pathname,
+            maxAge,
+          },
+        );
       },
-      exitPreviewMode() {
+      exitPreviewMode(pathname) {
+        cookies.delete(previewCookieName, {
+          path: options.previewPathname?.(pathname) ?? pathname,
+        });
         session?.delete("cloakwpPreview");
       },
     });

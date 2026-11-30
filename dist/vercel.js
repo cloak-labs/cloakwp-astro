@@ -1,8 +1,9 @@
 import vercel from "@astrojs/vercel";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, rename, rm, symlink, writeFile, } from "node:fs/promises";
-import { basename, dirname, join, relative, sep } from "node:path";
+import { mkdir, readFile, rename, rm, symlink, writeFile, } from "node:fs/promises";
+import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { canonicalVercelPath } from "./vercel-path.js";
 const seeds = "_cloakwp-build";
 const functions = "_cloakwp-pages";
 const escapeRegex = (path) => path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -18,7 +19,8 @@ export function cloakWpVercel({ prerender, bypassToken, expiration = 86400, verc
         throw new Error("A server-side Vercel ISR bypass token is required.");
     const adapter = vercel({ ...options, isr: { expiration, bypassToken } });
     const hooks = adapter.hooks;
-    const publicSources = new Set();
+    const publicSources = new Map();
+    let generated = new Map();
     return {
         ...adapter,
         hooks: {
@@ -39,12 +41,30 @@ export function cloakWpVercel({ prerender, bypassToken, expiration = 86400, verc
                         {
                             name: "cloakwp:vercel-prerender",
                             hooks: {
-                                "astro:build:done": async () => {
-                                    await writeFallbacks(fileURLToPath(new URL(".vercel/output/", context.config.root)), publicSources);
+                                "astro:build:generated": ({ routeToHeaders }) => {
+                                    generated = routeToHeaders;
+                                },
+                                "astro:build:done": async ({ assets, dir }) => {
+                                    await writeFallbacks(fileURLToPath(new URL(".vercel/output/", context.config.root)), publicSources, generated, assets, dir, context.config);
                                 },
                             },
                         },
                     ],
+                });
+            },
+            async "astro:config:done"(context) {
+                // Collect the public integration API's concrete paths for both pages and endpoints.
+                await hooks["astro:config:done"]?.({
+                    ...context,
+                    setAdapter(adapter) {
+                        context.setAdapter({
+                            ...adapter,
+                            adapterFeatures: {
+                                ...adapter.adapterFeatures,
+                                staticHeaders: true,
+                            },
+                        });
+                    },
                 });
             },
             async "astro:routes:resolved"(context) {
@@ -55,13 +75,14 @@ export function cloakWpVercel({ prerender, bypassToken, expiration = 86400, verc
                     if (!route)
                         throw new Error("Missing public on-demand Astro route " + pattern);
                     // @astrojs/vercel wraps the whole match to forward the original path as $1.
-                    publicSources.add(normalizeRegex("^(" + route.patternRegex.source.slice(1, -1) + ")$"));
+                    publicSources.set(normalizeRegex("^(" + route.patternRegex.source.slice(1, -1) + ")$"), pattern);
                 }
             },
         },
     };
 }
-async function writeFallbacks(out, publicSources) {
+async function writeFallbacks(out, publicSources, generated, assets, dir, config) {
+    const base = config.base.replace(/\/+$/, "");
     const manifestPath = join(out, "config.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
     const nativeConfig = JSON.parse(await readFile(join(out, "functions/_isr.prerender-config.json"), "utf8"));
@@ -70,14 +91,27 @@ async function writeFallbacks(out, publicSources) {
         if (!rule.src || !rule.dest?.startsWith("/_isr?"))
             continue;
         const source = normalizeRegex(rule.src);
-        if (publicSources.has(source)) {
+        const pattern = publicSources.get(source);
+        if (pattern) {
             if (!rule.dest.includes("$1"))
                 throw new Error("Missing Vercel ISR path capture.");
-            publicRoutes.set(rule, { pattern: new RegExp(source), fallbacks: [] });
+            publicRoutes.set(rule, { pattern, fallbacks: [] });
+            // The original-path capture is also Vercel's cache key for previously unseen slugs.
+            // Give both slash spellings one key when Astro accepts either spelling.
+            let routeBody = source.slice(2, -2);
+            if (config.trailingSlash === "ignore" && routeBody.endsWith("/?")) {
+                routeBody = routeBody.slice(0, -2);
+                rule.src = "^(" + escapeRegex(base) + routeBody + ")/?$";
+            }
+            else {
+                rule.src = "^(" + escapeRegex(base) + routeBody + ")$";
+            }
         }
         else {
             // Request-specific routes (including editor sessions and forms) keep normal SSR.
             rule.dest = "/_render";
+            if (base)
+                rule.src = "^" + escapeRegex(base) + source.slice(1);
         }
     }
     const filesystem = manifest.routes.findIndex((rule) => rule.handle === "filesystem");
@@ -89,24 +123,35 @@ async function writeFallbacks(out, publicSources) {
     const seedDir = join(out, "static", seeds);
     const fnDir = join(out, "functions", functions);
     await mkdir(fnDir, { recursive: true });
+    const outputs = new Set();
+    for (const [pattern, urls] of assets) {
+        if (pattern === "/" + seeds || pattern.startsWith("/" + seeds + "/")) {
+            for (const url of urls)
+                outputs.add(relative(fileURLToPath(dir), fileURLToPath(url)));
+        }
+    }
     let fallbackCount = 0;
-    for (const entry of await readdir(seedDir, {
-        recursive: true,
-        withFileTypes: true,
-    })) {
-        if (!entry.isFile())
+    for (const [seedPath, { route, headers }] of generated) {
+        if (route.pattern !== "/" + seeds &&
+            !route.pattern.startsWith("/" + seeds + "/"))
             continue;
-        const file = join(entry.parentPath, entry.name);
-        const location = relative(seedDir, file).split(sep).join("/");
-        const ext = entry.name.split(".").pop();
-        if (!types[ext])
-            throw new Error("Unexpected prerender content type " + location);
-        const pathname = "/" + location.replace(/(?:^|\/)index\.html$/, "").replace(/\.html$/, "");
-        const publicPath = encodeURI(pathname);
-        const route = [...publicRoutes.entries()].find(([, route]) => route.pattern.test(publicPath) || route.pattern.test(publicPath + "/"));
-        if (!route)
-            throw new Error("No public ISR route accepts " + pathname);
-        const [rule, { fallbacks }] = route;
+        const publicPattern = route.pattern.slice(seeds.length + 1) || "/";
+        const entry = [...publicRoutes].find(([, value]) => value.pattern === publicPattern);
+        if (!entry)
+            throw new Error("Missing public ISR rule for " + publicPattern);
+        const [rule, { fallbacks }] = entry;
+        // Match the concrete route to Astro's emitted asset, including file and directory builds.
+        const relativePath = seedPath.replace(/^\/|\/$/g, "");
+        const candidates = route.type === "endpoint"
+            ? [relativePath]
+            : [relativePath + "/index.html", relativePath + ".html"];
+        const outputFile = candidates.find((path) => outputs.has(path));
+        if (!outputFile)
+            throw new Error("Missing prerender asset for " + seedPath);
+        const file = join(out, "static", outputFile);
+        const ext = outputFile.split(".").pop();
+        const publicPath = new URL(base + (seedPath.slice(seeds.length + 1) || "/"), "https://astro.invalid").pathname;
+        const pathname = canonicalVercelPath(publicPath, config.trailingSlash);
         const id = createHash("sha256").update(pathname).digest("hex").slice(0, 24);
         const asset = join(fnDir, id);
         const fallback = asset + ".prerender-fallback." + ext;
@@ -115,12 +160,18 @@ async function writeFallbacks(out, publicSources) {
         await writeFile(asset + ".prerender-config.json", JSON.stringify({
             ...nativeConfig,
             fallback: basename(fallback),
-            initialHeaders: { "Content-Type": types[ext] + "; charset=utf-8" },
+            initialHeaders: {
+                "Content-Type": headers.get("Content-Type") ??
+                    (types[ext] ?? "application/octet-stream") +
+                        (types[ext] ? "; charset=utf-8" : ""),
+            },
         }));
         // The platform calls an ISR function by its internal path. Keep the official
         // adapter's signed original-path parameter so Astro matches the public route.
         fallbacks.push({
-            src: pathname === "/" ? "^/$" : "^" + escapeRegex(publicPath) + "/?$",
+            src: pathname === "/"
+                ? "^/$"
+                : "^" + escapeRegex(pathname.replace(/\/$/, "")) + "/?$",
             dest: rule
                 .dest.replace("/_isr?", "/" + functions + "/" + id + "?")
                 .replace("$1", encodeURIComponent(pathname)),
@@ -129,9 +180,11 @@ async function writeFallbacks(out, publicSources) {
     }
     if (!fallbackCount)
         throw new Error("The Astro build produced no ISR fallbacks.");
-    await rm(seedDir, { recursive: true });
-    manifest.routes.splice(filesystem, 0, {
-        src: "^/(?:_cloakwp-(?:build|pages)|_isr|_render)(?:/.*)?$",
+    await rm(seedDir, { recursive: true, force: true });
+    manifest.routes.unshift({
+        src: "^" +
+            (base ? "(?:" + escapeRegex(base) + ")?" : "") +
+            "/(?:_cloakwp-(?:build|pages)|_isr|_render)(?:/.*)?$",
         status: 404,
     });
     // Keep static files and higher-priority request-specific routes ahead of the fallback.

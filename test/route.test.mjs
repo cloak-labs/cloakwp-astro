@@ -43,3 +43,44 @@ test("preview sessions apply to their own pathname until expiry", async () => {
   record.expires = Date.now() - 1000;
   assert.equal(await lookup("/projects"), undefined);
 });
+
+test("the webhook finishes invalidation before scheduling optional standalone page warming", async (t) => {
+  const refreshed = [];
+  const fetched = [];
+  let warm;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    fetched.push(url.href);
+    return new Response("page");
+  });
+  const handler = createCloakWpRouteHandler({
+    secret: () => "test",
+    session: () => ({}),
+    indexPaths: ["/sitemap.xml"],
+    warmOrigin: "https://frontend.example",
+    afterResponse: (work) => {
+      warm = work;
+    },
+  });
+  const response = await handler({
+    request: new Request("https://frontend.example/api/cloakwp/revalidate", {
+      method: "POST",
+      headers: { authorization: "Bearer test" },
+      body: JSON.stringify({ paths: ["/article/", "/article"] }),
+    }),
+    params: { route: "revalidate" },
+    cache: { enabled: true, invalidate: ({ path }) => refreshed.push(path) },
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(refreshed.sort(), [
+    "/article",
+    "/article/",
+    "/sitemap.xml",
+    "/sitemap.xml/",
+  ]);
+  assert.deepEqual(fetched, []);
+  await warm();
+  assert.deepEqual(fetched, [
+    "https://frontend.example/article",
+    "https://frontend.example/sitemap.xml",
+  ]);
+});
