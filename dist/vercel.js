@@ -101,6 +101,12 @@ async function writeFallbacks(out, publicSources, generated, assets, dir, config
             let routeBody = source.slice(2, -2);
             if (config.trailingSlash === "ignore" && routeBody.endsWith("/?")) {
                 routeBody = routeBody.slice(0, -2);
+                // An empty optional rest segment on /base/ or /news/ must leave the
+                // slash outside the cache key. The site root itself still uses "/".
+                const rest = "(?:/(.*?))?";
+                if ((base || routeBody !== rest) && routeBody.endsWith(rest)) {
+                    routeBody = routeBody.slice(0, -rest.length) + "(?:/(.+?))?";
+                }
                 rule.src = "^(" + escapeRegex(base) + routeBody + ")/?$";
             }
             else {

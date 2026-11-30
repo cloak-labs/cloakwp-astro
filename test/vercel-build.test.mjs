@@ -127,6 +127,10 @@ for (const [base, trailingSlash, format] of [
         prefix + "/new-page",
       );
       assert.equal(capture.exec(prefix + "/new-page")[1], prefix + "/new-page");
+      if (prefix) {
+        assert.equal(capture.exec(prefix)[1], prefix);
+        assert.equal(capture.exec(prefix + "/")[1], prefix);
+      }
     }
     const dir = join(out, "functions/_cloakwp-pages");
     const config = JSON.parse(
